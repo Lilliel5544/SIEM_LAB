@@ -2,15 +2,15 @@
   "index_version": "1.0.0",
   "attack_schema_version": "1.1.0",
   "attack_version": "19.1",
-  "source_attack_final_sha256": "b2473e79864579db647f1a4fe7fb560e19e4f8f8008f1b49558ee6415952973d",
+  "source_attack_final_sha256": "16cda6d4e3b0dca9340e6b84f403b335624cc7093665f145540c2809ea33a03e",
   "attack_final_sha256": "16cda6d4e3b0dca9340e6b84f403b335624cc7093665f145540c2809ea33a03e",
   "embedding_model": "basel/ATTACK-BERT",
-  "embedding_model_revision": "81e30f983a822c606825507b63ae318a6830a8a2",
+  "embedding_model_revision": "unknown",
   "sparse_method": "bm25",
   "document_builder_version": "1.0.0",
   "technique_count": 18,
   "procedure_count": 954,
-  "created_at": "2026-10-01T08:23:27.516083+00:00",
+  "created_at": "2026-12-03T05:09:55.065542+00:00",
   "validation_warnings": [
     "T1071.001: parent T1071 is outside the supported subset; parent fallback is disabled for this technique",
     "T1505.003: parent T1505 is outside the supported subset; parent fallback is disabled for this technique"

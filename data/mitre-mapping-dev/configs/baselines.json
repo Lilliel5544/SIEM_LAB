@@ -1,0 +1,26 @@
+{
+  "bm25_only": {
+    "variant": "top1",
+    "extra_variants": ["threshold"],
+    "min_score": 0.0,
+    "margin_ratio": 0.1,
+    "top_k": 5,
+    "trace_limit": 20
+  },
+  "deepseek_only": {
+    "model": "deepseek-flash",
+    "mode": "closed_set",
+    "temperature": 0.0,
+    "repeats": 1,
+    "max_output_tokens": 8192,
+    "api_key_env": "DEEPSEEK_API_KEY_NCKH",
+    "request_timeout": 300,
+    "max_retries": 2,
+    "delay_seconds": 1.5,
+    "backoff_cap_seconds": 60
+  },
+  "evaluation": {
+    "top_n": 3,
+    "partial_credit_parent": 0.5
+  }
+}

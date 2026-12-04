@@ -76,7 +76,7 @@ def unwrap_payload(value: Any) -> dict[str, Any]:
     return value
 
 
-def build_retrieval_text(alert: dict[str, Any]) -> str:
+def build_network_retrieval_text(alert: dict[str, Any]) -> str:
     fields = [
         ("IDS rule", _get(alert, "producer.rule_name")),
         ("Event type", _get(alert, "event.type")),
@@ -109,6 +109,52 @@ def build_retrieval_text(alert: dict[str, Any]) -> str:
         parts.append(f"{label}: {display}.")
     return "\n".join(parts)
 
+
+def build_endpoint_retrieval_text(
+    alert: dict[str, Any]
+) -> str:
+
+    fields = [
+        ("Source", _get(alert, "producer.name")),
+        ("Event", _get(alert, "event.type")),
+        ("Action", _get(alert, "event.action")),
+        ("Operating system", _get(alert, "host.os")),
+        ("Process", _get(alert, "process.name")),
+        ("Command", _get(alert, "process.command_line")),
+        ("Parent process", _get(alert, "process.parent_name")),
+        ("Integrity", _get(alert, "process.integrity_level")),
+    ]
+
+    parts = []
+
+    for label, value in fields:
+        if value is None:
+            continue
+
+        text = str(value).strip()
+
+        if not text or text.lower() == "unknown":
+            continue
+
+        parts.append(f"{label}: {text}")
+
+    return "\n".join(parts)
+
+
+def build_retrieval_text(
+    alert: dict[str, Any]
+) -> str:
+
+    producer_type = _get(alert, "producer.type")
+    producer_name = _get(alert, "producer.name")
+
+    if (
+        producer_type == "endpoint"
+        or producer_name in {"sysmon", "auditd"}
+    ):
+        return build_endpoint_retrieval_text(alert)
+
+    return build_network_retrieval_text(alert)
 
 def normalize_alert(payload: Any) -> dict[str, Any]:
     source = unwrap_payload(payload)

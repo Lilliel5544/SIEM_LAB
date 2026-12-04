@@ -1,0 +1,1385 @@
+﻿
+
+========== schemas\normalized_alert.schema.json ==========
+
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.soc/schemas/normalized_alert.schema.json",
+  "title": "Normalized IDS alert",
+  "type": "object",
+  "required": ["schema_version", "producer", "event", "derived"],
+  "properties": {
+    "producer": {
+      "type": "object",
+      "required": ["rule_name"],
+      "properties": {"rule_name": {"type": "string", "minLength": 1}}
+    },
+    "event": {"type": "object"},
+    "derived": {
+      "type": "object",
+      "required": ["retrieval_text", "renderer_version"],
+      "properties": {
+        "retrieval_text": {"type": "string", "minLength": 1},
+        "renderer_version": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "additionalProperties": true
+}
+
+
+========== src\mitre_mapper\normalization.py ==========
+
+from __future__ import annotations
+
+import json
+import re
+from copy import deepcopy
+from typing import Any
+
+
+def _get(value: Any, path: str, default: Any = None) -> Any:
+    current = value
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return default
+        current = current[part]
+    return current
+
+
+def _first(source: dict[str, Any], *paths: str) -> Any:
+    for path in paths:
+        value = _get(source, path)
+        if value is not None:
+            return value
+    return None
+
+
+def _string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    values = value if isinstance(value, (list, tuple, set)) else [value]
+    result: list[str] = []
+    for item in values:
+        text = str(item).strip()
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _infer_event_semantics(rule_name: Any, http_status: Any) -> tuple[str, str, str]:
+    """Infer controlled behavior fields from sensor language, never test markers."""
+    text = str(rule_name or "").lower()
+    if re.search(r"\b(brute[ -]?force|password (?:spray|guess)|credential attack)\b", text):
+        return "authentication", "login", "failure"
+    if re.search(r"\b(scan|scanner|enumerat|fingerprint|service discovery|reconnaissance)\w*\b", text):
+        action = "discover" if "discovery" in text or "enumerat" in text else "probe"
+        return "network_scan", action, "unknown"
+    if re.search(r"\b(c2|command and control|beacon)\b", text):
+        return "network_communication", "connect", "unknown"
+    if re.search(r"\b(exfiltrat|data transfer|encoded payload)\w*\b", text):
+        return "data_transfer", "transfer", "unknown"
+    if re.search(
+        r"\b(sql injection|xss|cross-site scripting|path traversal|lfi|file inclusion|"
+        r"command injection|prototype pollution|jwt tamper|ssrf|file upload|framing conflict)\b",
+        text,
+    ):
+        return "web_request", "exploit", "unknown"
+    try:
+        status = int(http_status)
+    except (TypeError, ValueError):
+        status = None
+    if status in {401, 403}:
+        return "authentication", "login", "failure"
+    return "network_event", "unknown", "unknown"
+
+
+def unwrap_payload(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError("Alert payload must be a JSON object")
+    if isinstance(value.get("body"), dict):
+        value = value["body"]
+    elif isinstance(value.get("body"), str):
+        value = json.loads(value["body"])
+    if isinstance(value.get("alert"), dict) and not value.get("producer"):
+        value = value["alert"]
+    return value
+
+
+def build_retrieval_text(alert: dict[str, Any]) -> str:
+    fields = [
+        ("IDS rule", _get(alert, "producer.rule_name")),
+        ("Event type", _get(alert, "event.type")),
+        ("Action", _get(alert, "event.action")),
+        ("Outcome", _get(alert, "event.outcome")),
+        ("Disposition", _get(alert, "event.disposition")),
+        ("Data source", _get(alert, "data_source.category")),
+        ("Target type", _get(alert, "target.type")),
+        ("Protocol", _get(alert, "network.application_protocol") or _get(alert, "network.transport")),
+        ("Source port", _get(alert, "source.port")),
+        ("Destination port", _get(alert, "target.port")),
+        ("HTTP method", _get(alert, "http.method")),
+        ("HTTP path", _get(alert, "http.path")),
+        ("HTTP query", _get(alert, "http.query")),
+        ("HTTP status", _get(alert, "http.status_code")),
+        ("DNS query", _get(alert, "dns.question.name")),
+        ("Network direction", _get(alert, "network.direction")),
+        ("Attack pattern", _get(alert, "derived.attack_pattern")),
+        ("Declared MITRE tactics", _get(alert, "mitre.tactic_ids")),
+        ("Declared MITRE techniques", _get(alert, "mitre.technique_ids")),
+    ]
+    parts = []
+    for label, value in fields:
+        if value is None or value == "":
+            continue
+        if isinstance(value, (list, tuple, set)):
+            display = ", ".join(str(item) for item in value)
+        else:
+            display = str(value).replace("_", " ")
+        parts.append(f"{label}: {display}.")
+    return "\n".join(parts)
+
+
+def normalize_alert(payload: Any) -> dict[str, Any]:
+    source = unwrap_payload(payload)
+    if source.get("producer") and source.get("event"):
+        alert = deepcopy(source)
+        alert.setdefault("schema_version", "1.0")
+        alert.setdefault("derived", {})
+        if not alert["derived"].get("retrieval_text"):
+            alert["derived"]["retrieval_text"] = build_retrieval_text(alert)
+        alert["derived"].setdefault("renderer_version", "retrieval-text-renderer-1.0")
+        return alert
+
+    wazuh = source.get("_source") if isinstance(source.get("_source"), dict) else source
+    data = wazuh.get("data") if isinstance(wazuh.get("data"), dict) else {}
+    sensor_rule_name = _first(
+        wazuh,
+        "data.alert.signature",
+        "data.signature",
+        "alert.signature",
+        "message",
+    )
+    sensor_rule_id = _first(
+        wazuh, "data.alert.signature_id", "data.signature_id", "alert.signature_id",
+    )
+    collector_rule_id = _first(wazuh, "rule.id")
+    tactic_ids = _string_list(_first(
+        wazuh, "data.alert.metadata.mitre_tactic_id",
+        "alert.metadata.mitre_tactic_id", "rule.mitre.tactic",
+    ))
+    technique_ids = _string_list(_first(
+        wazuh, "data.alert.metadata.mitre_technique_id",
+        "alert.metadata.mitre_technique_id", "rule.mitre.id",
+    ))
+    wazuh_description = _first(wazuh, "rule.description")
+    rule_name_parts = []
+    for value in (sensor_rule_name, wazuh_description):
+        if value and value not in rule_name_parts:
+            rule_name_parts.append(str(value))
+    rule_name = " | ".join(rule_name_parts) or "Unknown IDS alert"
+    http_status = _first(wazuh, "data.http.status", "http.response.status_code")
+    inferred_type, inferred_action, inferred_outcome = _infer_event_semantics(rule_name, http_status)
+    raw_event_type = _first(wazuh, "event.type", "data.event_type", "data.event.type")
+    event_type = inferred_type if raw_event_type in {None, "", "alert"} else raw_event_type
+    action = _first(wazuh, "event.action", "data.event.action", "data.action") or inferred_action
+    application_protocol = _first(wazuh, "data.app_proto", "network.protocol")
+    target_type = "application" if application_protocol in {"http", "tls"} or event_type == "web_request" else "service"
+    alert: dict[str, Any] = {
+        "schema_version": "1.0",
+        "producer": {
+            "type": "nids",
+            "name": _first(wazuh, "data.app_proto", "decoder.name") or "Suricata/Wazuh",
+            "rule_id": sensor_rule_id or collector_rule_id,
+            "rule_name": rule_name or "Unknown IDS alert",
+        },
+        "data_source": {"category": "network_traffic", "subcategory": _first(wazuh, "rule.groups.0")},
+        "event": {
+            "type": event_type,
+            "action": action,
+            "outcome": _first(wazuh, "event.outcome", "data.event.outcome") or inferred_outcome,
+            "disposition": _first(wazuh, "data.alert.action", "event.disposition") or "unknown",
+        },
+        "source": {
+            "type": "host",
+            "ip": _first(wazuh, "data.src_ip", "data.srcip", "source.ip"),
+            "port": _first(wazuh, "data.src_port", "data.srcport", "source.port"),
+        },
+        "target": {
+            "type": target_type,
+            "ip": _first(wazuh, "data.dest_ip", "data.dst_ip", "data.destip", "destination.ip"),
+            "port": _first(wazuh, "data.dest_port", "data.dst_port", "data.destport", "destination.port"),
+        },
+        "network": {
+            "transport": _first(wazuh, "data.proto", "network.transport"),
+            "application_protocol": application_protocol,
+            "direction": _first(wazuh, "data.direction", "network.direction", "data.flow.direction"),
+        },
+    }
+    if collector_rule_id is not None and str(collector_rule_id) != str(sensor_rule_id):
+        alert["producer"]["collector_rule_id"] = collector_rule_id
+    if tactic_ids or technique_ids:
+        alert["mitre"] = {
+            "tactic_ids": tactic_ids,
+            "technique_ids": technique_ids,
+            "source": "sensor_rule_metadata",
+        }
+    http = {
+        "method": _first(wazuh, "data.http.http_method", "http.request.method"),
+        "path": _first(wazuh, "data.http.url", "url.path"),
+        "status_code": http_status,
+    }
+    if any(value is not None for value in http.values()):
+        alert["http"] = http
+    alert["derived"] = {
+        "retrieval_text": build_retrieval_text(alert),
+        "renderer_version": "retrieval-text-renderer-1.0",
+    }
+    return alert
+
+
+========== src\mitre_mapper\evidence.py ==========
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+MISSING = object()
+
+
+def field_value(document: dict[str, Any], dotted_path: str) -> Any:
+    value: Any = document
+    for part in dotted_path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return MISSING
+        value = value[part]
+    return value
+
+
+def _casefold(value: Any) -> Any:
+    return value.casefold() if isinstance(value, str) else value
+
+
+def rule_matches(rule: dict[str, Any], alert: dict[str, Any]) -> bool:
+    actual = field_value(alert, rule.get("field", ""))
+    operator = rule.get("operator")
+    expected = rule.get("value")
+    if operator == "exists":
+        exists = actual is not MISSING and actual is not None
+        return exists is bool(expected)
+    if actual is MISSING or actual is None:
+        return False
+    if operator == "equals":
+        return _casefold(actual) == _casefold(expected)
+    if operator == "contains_any":
+        needles = expected if isinstance(expected, list) else [expected]
+        haystacks = actual if isinstance(actual, list) else [actual]
+        return any(
+            str(needle).casefold() in str(haystack).casefold()
+            for haystack in haystacks
+            for needle in needles
+            if needle is not None
+        )
+    if operator == "in":
+        choices = expected if isinstance(expected, list) else [expected]
+        actual_values = actual if isinstance(actual, list) else [actual]
+        folded = {_casefold(value) for value in choices}
+        return any(_casefold(value) in folded for value in actual_values)
+    if operator == "greater_than_or_equal":
+        try:
+            return float(actual) >= float(expected)
+        except (TypeError, ValueError):
+            return False
+    if operator == "matches_regex":
+        try:
+            return re.search(str(expected), str(actual), flags=re.IGNORECASE) is not None
+        except re.error:
+            return False
+    return False
+
+
+def _evidence_record(rule: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+    value = field_value(alert, rule["field"])
+    return {
+        "rule_id": rule.get("rule_id"),
+        "field": rule["field"],
+        "value": None if value is MISSING else value,
+        "weight": rule.get("weight", 0.0),
+        "reason": rule.get("reason", ""),
+    }
+
+
+def evaluate_evidence(payload: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+    required = payload.get("required_evidence", [])
+    required_matches = [rule_matches(rule, alert) for rule in required]
+    required_passed = all(required_matches) if required else True
+    matched_required = [
+        _evidence_record(rule, alert)
+        for rule, matched in zip(required, required_matches)
+        if matched
+    ]
+
+    exclusions = payload.get("exclusion_indicators", [])
+    matched_exclusions = [_evidence_record(rule, alert) for rule in exclusions if rule_matches(rule, alert)]
+    positives = payload.get("positive_evidence", [])
+    negatives = payload.get("negative_evidence", [])
+    matched_positive = [_evidence_record(rule, alert) for rule in positives if rule_matches(rule, alert)]
+    matched_negative = [_evidence_record(rule, alert) for rule in negatives if rule_matches(rule, alert)]
+    event_signal_present = any(
+        matched and str(rule.get("field", "")).startswith("event.")
+        for rule, matched in zip(required, required_matches)
+    ) or any(
+        str(item.get("field", "")).startswith("event.")
+        for item in matched_positive
+    )
+    raw_score = sum(float(value.get("weight", 0.0)) for value in matched_positive + matched_negative)
+    positive_capacity = sum(max(0.0, float(rule.get("weight", 0.0))) for rule in positives)
+    normalized_score = max(0.0, min(1.0, raw_score / max(positive_capacity, 0.001)))
+    rejection_reasons = []
+    if not required_passed:
+        missing = [rule.get("reason") or rule.get("rule_id") for rule, matched in zip(required, required_matches) if not matched]
+        rejection_reasons.append("Required evidence is missing: " + "; ".join(missing))
+    if matched_exclusions:
+        rejection_reasons.extend("Excluded: " + item["reason"] for item in matched_exclusions)
+    if not event_signal_present:
+        rejection_reasons.append(
+            "No required or positive event evidence matched the normalized alert."
+        )
+    return {
+        "required_passed": required_passed,
+        "event_signal_present": event_signal_present,
+        "excluded": bool(matched_exclusions),
+        "valid": required_passed and event_signal_present and not matched_exclusions,
+        "raw_evidence_score": round(raw_score, 6),
+        "evidence_score": round(normalized_score, 6),
+        "supporting_evidence": matched_required + matched_positive,
+        "contradictory_evidence": matched_negative + matched_exclusions,
+        "rejection_reasons": rejection_reasons,
+    }
+
+
+========== src\mitre_mapper\pipeline.py ==========
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from .clients import CrossEncoderReranker, HybridRetriever
+from .database import read_json
+from .evidence import evaluate_evidence
+from .normalization import normalize_alert
+from .settings import Settings
+
+
+class MappingPipeline:
+    FINAL_CANDIDATE_LIMIT = 5
+
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or Settings.load()
+        self.retriever = HybridRetriever(self.settings)
+        self.reranker = CrossEncoderReranker(self.settings)
+        self.manifest = read_json(self.settings.manifest_path)
+        self.documents = self.retriever.by_id
+
+    def map_alert(self, raw_alert: Any) -> dict[str, Any]:
+        started = time.perf_counter()
+        alert = normalize_alert(raw_alert)
+        metadata_result = self._map_declared_metadata(alert, started)
+        if metadata_result is not None:
+            return metadata_result
+        alert_text = (alert.get("derived") or {}).get("retrieval_text", "")
+        if not alert_text.strip():
+            raise ValueError("Normalized alert has no retrieval_text")
+        candidates, degraded = self.retriever.retrieve(alert_text)
+        ranked, reranker_degraded, reranker_version = self.reranker.rerank(
+            alert_text, candidates, limit=len(candidates),
+        )
+        degraded.extend(reranker_degraded)
+
+        evaluated: list[dict[str, Any]] = []
+        for candidate in ranked:
+            evaluation = self._evaluate_candidate(candidate, alert)
+            evaluated.append(evaluation)
+        self._add_parent_fallbacks(evaluated, alert)
+        self._apply_confusion_guard(evaluated)
+        final_pool = self._select_final_pool(evaluated, self.FINAL_CANDIDATE_LIMIT)
+        final_pool.sort(key=lambda value: (-value["candidate_score"], value["technique_id"]))
+        final_ids = {value["technique_id"] for value in final_pool}
+        for value in evaluated:
+            value["selected_for_final_pool"] = value["technique_id"] in final_ids
+        evaluated.sort(key=lambda value: (-value["candidate_score"], value["technique_id"]))
+
+        valid = final_pool
+        status = "insufficient_evidence"
+        primary = None
+        if valid:
+            winner = valid[0]
+            runner_up = valid[1] if len(valid) > 1 else None
+            margin = winner["candidate_score"] - (runner_up["candidate_score"] if runner_up else 0.0)
+            if winner["candidate_score"] >= self.settings.decision_threshold:
+                status = "mapped" if margin >= self.settings.uncertainty_margin else "uncertain"
+                primary = {
+                    "technique_id": winner["technique_id"],
+                    "name": winner["name"],
+                    "confidence": winner["candidate_score"],
+                }
+
+        chosen = valid[0] if primary else None
+        alternatives = []
+        for value in final_pool:
+            if chosen and value["technique_id"] == chosen["technique_id"]:
+                continue
+            reason = value["rejection_reason"]
+            if not reason and primary:
+                reason = "Lower final score than the primary mapping."
+            elif not reason:
+                reason = "Candidate did not satisfy the final decision threshold."
+            alternatives.append({
+                "technique_id": value["technique_id"],
+                "name": value["name"],
+                "confidence": value["candidate_score"],
+                "rejection_reason": reason,
+            })
+
+        rejected_candidates = []
+        for value in evaluated:
+            if value["technique_id"] in final_ids:
+                continue
+            rejected_candidates.append({
+                "technique_id": value["technique_id"],
+                "name": value["name"],
+                "confidence": value["candidate_score"],
+                "rejection_reason": value["rejection_reason"] or (
+                    "Candidate was outside the final top-5 valid pool."
+                ),
+            })
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+        return {
+            "mapping_status": status,
+            "primary_mapping": primary,
+            "supporting_evidence": chosen["supporting_evidence"] if chosen else [],
+            "contradictory_evidence": chosen["contradictory_evidence"] if chosen else [],
+            "alternative_candidates": alternatives,
+            "rejected_candidates": rejected_candidates,
+            "candidate_trace": [self._trace(value) for value in evaluated],
+            "normalized_alert": alert,
+            "pipeline": {
+                "retriever_version": "hybrid-bm25-attackbert-1.0.0",
+                "reranker_version": reranker_version,
+                "reranker_score_formula": "per_query_minmax(raw_reranker_score)",
+                "rule_engine_version": "1.0.0",
+                "final_candidate_limit": self.FINAL_CANDIDATE_LIMIT,
+                "attack_index_version": self.manifest["index_version"],
+                "attack_final_sha256": self.manifest["attack_final_sha256"],
+                "collection": self.settings.collection_name,
+                "degraded_modes": degraded,
+                "latency_ms": elapsed_ms,
+            },
+        }
+
+    def _map_declared_metadata(
+        self, alert: dict[str, Any], started: float,
+    ) -> dict[str, Any] | None:
+        mitre = alert.get("mitre") if isinstance(alert.get("mitre"), dict) else {}
+        declared = mitre.get("technique_ids")
+        if not isinstance(declared, list):
+            return None
+        technique_ids: list[str] = []
+        for value in declared:
+            technique_id = str(value).strip().upper()
+            if technique_id in self.documents and technique_id not in technique_ids:
+                technique_ids.append(technique_id)
+        if not technique_ids:
+            return None
+
+        mappings = [
+            {
+                "technique_id": technique_id,
+                "name": self.documents[technique_id]["name"],
+                "confidence": 1.0,
+            }
+            for technique_id in technique_ids
+        ]
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+        return {
+            "mapping_status": "mapped",
+            "mapping_source": "sensor_rule_metadata",
+            "primary_mapping": mappings[0],
+            "mappings": mappings,
+            "supporting_evidence": [{
+                "rule_id": "META-MITRE-001",
+                "field": "mitre.technique_ids",
+                "value": technique_ids,
+                "weight": 1.0,
+                "reason": "The originating IDS rule declares MITRE ATT&CK technique metadata.",
+            }],
+            "contradictory_evidence": [],
+            "alternative_candidates": [],
+            "candidate_trace": [],
+            "normalized_alert": alert,
+            "pipeline": {
+                "retriever_version": "metadata-direct-1.0.0",
+                "reranker_version": "not_used",
+                "rule_engine_version": "1.0.0",
+                "attack_index_version": self.manifest["index_version"],
+                "attack_final_sha256": self.manifest["attack_final_sha256"],
+                "collection": self.settings.collection_name if hasattr(self, "settings") else None,
+                "degraded_modes": [],
+                "latency_ms": elapsed_ms,
+            },
+        }
+
+    def _evaluate_candidate(self, candidate: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        payload = candidate["document"]["payload"]
+        evidence = evaluate_evidence(payload, alert)
+        score = (
+            self.settings.retrieval_weight * candidate["fusion_score"]
+            + self.settings.reranker_weight * candidate["reranker_score"]
+            + self.settings.evidence_weight * evidence["evidence_score"]
+        )
+        return {
+            **candidate,
+            **evidence,
+            "candidate_score": round(max(0.0, min(1.0, score)), 6),
+            "rejection_reason": "; ".join(evidence["rejection_reasons"]),
+            "fallback_from": None,
+        }
+
+    def _add_parent_fallbacks(self, evaluated: list[dict[str, Any]], alert: dict[str, Any]) -> None:
+        present = {value["technique_id"] for value in evaluated}
+        additions = []
+        for candidate in list(evaluated):
+            parent_id = candidate["document"]["payload"].get("parent_id")
+            if candidate["valid"] or not parent_id or parent_id in present or parent_id not in self.documents:
+                continue
+            parent_document = self.documents[parent_id]
+            inherited = {
+                "technique_id": parent_id,
+                "name": parent_document["name"],
+                "dense_score": candidate["dense_score"],
+                "bm25_score": candidate["bm25_score"],
+                "fusion_score": round(candidate["fusion_score"] * 0.95, 6),
+                "matched_terms": candidate["matched_terms"],
+                "document": parent_document,
+                "rank_before_rerank": candidate["rank_before_rerank"],
+                "rank_after_rerank": candidate["rank_after_rerank"],
+                "reranker_raw_score": candidate["reranker_raw_score"],
+                "reranker_score": round(candidate["reranker_score"] * 0.95, 6),
+            }
+            result = self._evaluate_candidate(inherited, alert)
+            result["fallback_from"] = candidate["technique_id"]
+            additions.append(result)
+            present.add(parent_id)
+        evaluated.extend(additions)
+
+    @staticmethod
+    def _select_final_pool(
+        evaluated: list[dict[str, Any]], limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Backfill by reranker rank until the final pool has only valid candidates."""
+        ranked_valid = sorted(
+            (value for value in evaluated if value["valid"]),
+            key=lambda value: (
+                value.get("rank_after_rerank", 10**9),
+                value.get("rank_before_rerank", 10**9),
+                value["technique_id"],
+            ),
+        )
+        return ranked_valid[:limit]
+
+    @staticmethod
+    def _apply_confusion_guard(evaluated: list[dict[str, Any]]) -> None:
+        by_id = {value["technique_id"]: value for value in evaluated}
+        for candidate in evaluated:
+            if not candidate["valid"]:
+                continue
+            relations = candidate["document"]["payload"].get("confusable_techniques", [])
+            for relation in relations:
+                other = by_id.get(relation.get("technique_id"))
+                if not other or not other["valid"]:
+                    continue
+                if other["evidence_score"] >= candidate["evidence_score"] + 0.2:
+                    penalty = 0.2 if relation.get("hard_negative") else 0.1
+                    candidate["candidate_score"] = round(max(0.0, candidate["candidate_score"] - penalty), 6)
+                    candidate["contradictory_evidence"].append({
+                        "rule_id": "CONFUSION-GUARD",
+                        "field": "candidate_comparison",
+                        "value": other["technique_id"],
+                        "weight": -penalty,
+                        "reason": f"Confusable candidate {other['technique_id']} has materially stronger structured evidence.",
+                    })
+
+    @staticmethod
+    def _trace(value: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "technique_id": value["technique_id"],
+            "name": value["name"],
+            "bm25_score": value["bm25_score"],
+            "dense_score": value["dense_score"],
+            "fusion_score": value["fusion_score"],
+            "matched_terms": value["matched_terms"],
+            "rank_before_rerank": value["rank_before_rerank"],
+            "reranker_raw_score": round(value["reranker_raw_score"], 6),
+            "reranker_score": round(value["reranker_score"], 6),
+            "rank_after_rerank": value["rank_after_rerank"],
+            "required_passed": value["required_passed"],
+            "event_signal_present": value["event_signal_present"],
+            "excluded": value["excluded"],
+            "evidence_score": value["evidence_score"],
+            "candidate_score": value["candidate_score"],
+            "selected_for_final_pool": value.get("selected_for_final_pool", False),
+            "fallback_from": value["fallback_from"],
+            "rejection_reason": value["rejection_reason"],
+        }
+
+
+========== src\mitre_mapper\api.py ==========
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
+
+from .clients import QdrantClient, ServiceError, probe_http
+from .pipeline import MappingPipeline
+from .settings import Settings
+
+
+settings = Settings.load()
+pipeline: MappingPipeline | None = None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global pipeline
+    pipeline = MappingPipeline(settings)
+    yield
+
+
+app = FastAPI(
+    title="IDS Alert to MITRE ATT&CK Mapper",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+def _authorize(x_api_key: str | None) -> None:
+    if settings.api_key and x_api_key != settings.api_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+
+def _dependency_timeout() -> float:
+    # Docker allows five seconds for the whole healthcheck. Run the three
+    # probes concurrently and keep each one below that outer deadline.
+    return min(settings.request_timeout, 3.0)
+
+
+def _check_qdrant() -> dict[str, Any]:
+    info = QdrantClient(
+        settings.qdrant_url,
+        settings.collection_name,
+        _dependency_timeout(),
+    ).collection_info()
+    if not info:
+        raise ServiceError(f"Collection {settings.collection_name} does not exist")
+
+    result = info.get("result") if isinstance(info, dict) else None
+    if not isinstance(result, dict):
+        raise ServiceError("Qdrant returned an invalid collection response")
+
+    collection_status = result.get("status")
+    if collection_status == "red":
+        raise ServiceError(f"Collection {settings.collection_name} is in red state")
+    points_count = result.get("points_count")
+    if not isinstance(points_count, int) or points_count <= 0:
+        raise ServiceError(f"Collection {settings.collection_name} contains no indexed techniques")
+
+    return {
+        "status": collection_status or "available",
+        "collection": settings.collection_name,
+        "points_count": points_count,
+    }
+
+
+def _check_embedding() -> dict[str, Any]:
+    probe_http(f"{settings.embedding_url}/health", _dependency_timeout())
+    return {"status": "ok"}
+
+
+def _check_reranker() -> dict[str, Any]:
+    response = probe_http(f"{settings.reranker_url}/health", _dependency_timeout())
+    if isinstance(response, dict) and response.get("status") not in (None, "ok"):
+        raise ServiceError(f"Reranker is not ready: {response.get('status')}")
+    return {
+        "status": "ok",
+        "model": response.get("model") if isinstance(response, dict) else None,
+        "revision": response.get("revision") if isinstance(response, dict) else None,
+    }
+
+
+def _check_dependencies() -> tuple[dict[str, Any], dict[str, str]]:
+    checks = {
+        "qdrant": _check_qdrant,
+        "embedding": _check_embedding,
+        "reranker": _check_reranker,
+    }
+    healthy: dict[str, Any] = {}
+    failures: dict[str, str] = {}
+
+    with ThreadPoolExecutor(max_workers=len(checks)) as executor:
+        futures = {executor.submit(check): name for name, check in checks.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                healthy[name] = future.result()
+            except Exception as exc:
+                failures[name] = str(exc)[:500]
+
+    return healthy, failures
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    if pipeline is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "starting",
+                "dependencies": {},
+                "failures": {"mapper": "Mapping pipeline is not initialized"},
+                "local_fallback": settings.local_fallback,
+            },
+        )
+
+    dependencies, failures = _check_dependencies()
+    return JSONResponse(
+        status_code=503 if failures else 200,
+        content={
+            "status": "unhealthy" if failures else "ok",
+            "dependencies": dependencies,
+            "failures": failures,
+            "local_fallback": settings.local_fallback,
+        },
+    )
+
+
+@app.post("/map")
+@app.post("/webhook/map")
+def map_alert(payload: dict[str, Any], x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    _authorize(x_api_key)
+    if pipeline is None:
+        raise HTTPException(status_code=503, detail="Mapping pipeline is not ready")
+    try:
+        return pipeline.map_alert(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Mapping pipeline failed: {exc}") from exc
+
+
+========== src\mitre_mapper\database.py ==========
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+
+TECHNIQUE_ID_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*", re.IGNORECASE)
+SUPPORTED_OPERATORS = {
+    "equals",
+    "contains_any",
+    "exists",
+    "in",
+    "greater_than_or_equal",
+    "matches_regex",
+}
+EVIDENCE_FIELDS = {
+    "producer",
+    "data_source",
+    "event",
+    "source",
+    "target",
+    "severity",
+    "network",
+    "http",
+    "dns",
+    "tls",
+    "file",
+    "user",
+    "derived",
+}
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def tokenize(text: str) -> list[str]:
+    return [match.group(0).lower() for match in TOKEN_RE.finditer(text or "")]
+
+
+def _merge(base: Any, override: Any) -> Any:
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = deepcopy(base)
+        for key, value in override.items():
+            merged[key] = _merge(merged.get(key), value)
+        return merged
+    return deepcopy(override)
+
+
+def apply_overrides(records: list[dict[str, Any]], overrides: dict[str, Any]) -> list[dict[str, Any]]:
+    output = []
+    seen = set()
+    for record in records:
+        technique_id = record.get("technique_id")
+        output.append(_merge(record, overrides.get(technique_id, {})))
+        seen.add(technique_id)
+    for technique_id, override in overrides.items():
+        if technique_id not in seen and isinstance(override, dict) and override.get("name"):
+            output.append(_merge({"technique_id": technique_id}, override))
+    return output
+
+
+def validate_database(records: Any) -> dict[str, list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not isinstance(records, list) or not records:
+        return {"errors": ["Database must be a non-empty JSON array."], "warnings": []}
+
+    ids: list[str] = []
+    for index, item in enumerate(records):
+        label = item.get("technique_id", f"record[{index}]") if isinstance(item, dict) else f"record[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{label}: must be an object")
+            continue
+        technique_id = item.get("technique_id")
+        if not isinstance(technique_id, str) or not TECHNIQUE_ID_RE.fullmatch(technique_id):
+            errors.append(f"{label}: invalid technique_id")
+        else:
+            ids.append(technique_id)
+        for key in ("schema_version", "name", "description", "source_metadata"):
+            if not item.get(key):
+                errors.append(f"{label}: missing {key}")
+        if not item.get("retrieval_text") and not item.get("behavioral_indicators") and not item.get("retrieval_keywords"):
+            errors.append(f"{label}: all optimized retrieval fields are empty")
+        metadata = item.get("source_metadata") or {}
+        if not metadata.get("attack_version") or not metadata.get("source_url"):
+            errors.append(f"{label}: incomplete source_metadata")
+
+        rule_ids: set[str] = set()
+        for group in ("required_evidence", "positive_evidence", "negative_evidence", "exclusion_indicators"):
+            rules = item.get(group, [])
+            if not isinstance(rules, list):
+                errors.append(f"{label}: {group} must be an array")
+                continue
+            for rule in rules:
+                rule_id = rule.get("rule_id")
+                if not rule_id:
+                    errors.append(f"{label}: evidence rule without rule_id in {group}")
+                elif rule_id in rule_ids:
+                    errors.append(f"{label}: duplicate evidence rule {rule_id}")
+                rule_ids.add(rule_id)
+                operator = rule.get("operator")
+                if operator not in SUPPORTED_OPERATORS:
+                    errors.append(f"{label}/{rule_id}: unsupported operator {operator!r}")
+                field = rule.get("field", "")
+                if not field or field.split(".", 1)[0] not in EVIDENCE_FIELDS:
+                    errors.append(f"{label}/{rule_id}: unsupported evidence field {field!r}")
+                if group != "exclusion_indicators":
+                    weight = rule.get("weight")
+                    if not isinstance(weight, (int, float)) or not -1.0 <= float(weight) <= 1.0:
+                        errors.append(f"{label}/{rule_id}: weight must be between -1 and 1")
+                    if group == "negative_evidence" and isinstance(weight, (int, float)) and weight > 0:
+                        errors.append(f"{label}/{rule_id}: negative evidence weight must be <= 0")
+
+    duplicates = sorted(value for value, count in Counter(ids).items() if count > 1)
+    if duplicates:
+        errors.append(f"Duplicate technique IDs: {', '.join(duplicates)}")
+    known = set(ids)
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("technique_id", "unknown")
+        parent = (item.get("parent_technique") or {}).get("technique_id")
+        if parent and parent not in known:
+            warnings.append(
+                f"{label}: parent {parent} is outside the supported subset; "
+                "parent fallback is disabled for this technique"
+            )
+        for child in item.get("sub_techniques", []):
+            child_id = child.get("technique_id") if isinstance(child, dict) else None
+            if child_id and child_id not in known:
+                warnings.append(f"{label}: declared sub-technique {child_id} is outside the supported subset")
+        for other in item.get("confusable_techniques", []):
+            other_id = other.get("technique_id") if isinstance(other, dict) else None
+            if other_id and other_id not in known:
+                warnings.append(f"{label}: confusable technique {other_id} is outside the supported subset")
+    return {"errors": sorted(set(errors)), "warnings": sorted(set(warnings))}
+
+
+def _names(values: Iterable[Any]) -> list[str]:
+    result: list[str] = []
+    for value in values or []:
+        if isinstance(value, str):
+            result.append(value)
+        elif isinstance(value, dict):
+            candidate = value.get("name") or value.get("entity_name") or value.get("technique_id")
+            if candidate:
+                result.append(str(candidate))
+    return result
+
+
+def build_document(item: dict[str, Any]) -> dict[str, Any]:
+    technique_id = item["technique_id"]
+    name = item["name"]
+    behaviors = [str(value) for value in item.get("behavioral_indicators", []) if value]
+    procedures = item.get("procedure_examples", [])[:8]
+    procedure_summaries = []
+    for procedure in procedures:
+        text = procedure.get("behavior_summary") or procedure.get("procedure_description") or ""
+        if text:
+            procedure_summaries.append(re.sub(r"\s+", " ", text).strip())
+
+    distinction_parts: list[str] = []
+    for relation in item.get("confusable_techniques", []):
+        distinction = relation.get("distinction") or {}
+        current = distinction.get("current_technique_when") or []
+        if current:
+            distinction_parts.append(" ".join(str(value) for value in current[:2]))
+    dense_parts = [f"Technique: {technique_id} {name}."]
+    if behaviors:
+        dense_parts.append("Behavioral indicators: " + "; ".join(behaviors) + ".")
+    elif item.get("retrieval_text"):
+        dense_parts.append(str(item["retrieval_text"]))
+    else:
+        dense_parts.append(re.sub(r"\s+", " ", item.get("description", "")).strip()[:1800])
+    if distinction_parts:
+        dense_parts.append("Distinguishing conditions: " + " ".join(distinction_parts))
+    if procedure_summaries:
+        dense_parts.append("Representative procedures: " + " ".join(procedure_summaries))
+    dense_text = " ".join(dense_parts)
+
+    tools = _names(item.get("associated_tools", []))
+    procedure_names = _names(procedures)
+    sparse_parts = [technique_id, name]
+    sparse_parts.extend(str(value) for value in item.get("aliases", []))
+    sparse_parts.extend(str(value) for value in item.get("retrieval_keywords", []))
+    sparse_parts.extend(behaviors)
+    sparse_parts.extend(tools)
+    sparse_parts.extend(procedure_names)
+    if len(sparse_parts) <= 2:
+        sparse_parts.append(item.get("retrieval_text") or item.get("description", ""))
+
+    parent = item.get("parent_technique") or {}
+    payload = {
+        "technique_id": technique_id,
+        "name": name,
+        "tactics": [value.get("tactic_id", value.get("name")) for value in item.get("tactics", []) if isinstance(value, dict)],
+        "platforms": item.get("platforms", []),
+        "data_sources": item.get("data_sources", []),
+        "parent_id": parent.get("technique_id"),
+        "sub_technique_ids": [value.get("technique_id") for value in item.get("sub_techniques", []) if isinstance(value, dict)],
+        "confusable_ids": [value.get("technique_id") for value in item.get("confusable_techniques", []) if isinstance(value, dict)],
+        "confusable_techniques": item.get("confusable_techniques", []),
+        "required_evidence": item.get("required_evidence", []),
+        "positive_evidence": item.get("positive_evidence", []),
+        "negative_evidence": item.get("negative_evidence", []),
+        "exclusion_indicators": item.get("exclusion_indicators", []),
+        "mapping_guidance": item.get("mapping_guidance", {}),
+        "attack_version": (item.get("source_metadata") or {}).get("attack_version"),
+        "dense_text": dense_text,
+    }
+    return {
+        "technique_id": technique_id,
+        "name": name,
+        "dense_text": dense_text,
+        "sparse_text": " ".join(value for value in sparse_parts if value),
+        "payload": payload,
+    }
+
+
+def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    with path.open("r", encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+def build_bm25_index(documents: list[dict[str, Any]], k1: float = 1.5, b: float = 0.75) -> dict[str, Any]:
+    tokenized = [tokenize(document["sparse_text"]) for document in documents]
+    doc_count = len(tokenized)
+    average_length = sum(map(len, tokenized)) / max(doc_count, 1)
+    document_frequency: Counter[str] = Counter()
+    for tokens in tokenized:
+        document_frequency.update(set(tokens))
+    terms = sorted(document_frequency)
+    token_to_index = {term: index for index, term in enumerate(terms)}
+    idf = {
+        term: math.log(1.0 + (doc_count - frequency + 0.5) / (frequency + 0.5))
+        for term, frequency in document_frequency.items()
+    }
+    vectors: dict[str, dict[str, list[float] | list[int]]] = {}
+    for document, tokens in zip(documents, tokenized):
+        frequencies = Counter(tokens)
+        denominator_length = k1 * (1.0 - b + b * len(tokens) / max(average_length, 1.0))
+        weighted = []
+        for term, frequency in frequencies.items():
+            weight = idf[term] * (frequency * (k1 + 1.0)) / (frequency + denominator_length)
+            weighted.append((token_to_index[term], weight))
+        weighted.sort()
+        vectors[document["technique_id"]] = {
+            "indices": [value[0] for value in weighted],
+            "values": [round(value[1], 8) for value in weighted],
+        }
+    return {
+        "method": "bm25",
+        "k1": k1,
+        "b": b,
+        "document_count": doc_count,
+        "average_document_length": average_length,
+        "token_to_index": token_to_index,
+        "idf": idf,
+        "document_vectors": vectors,
+    }
+
+
+def build_query_vector(text: str, index: dict[str, Any]) -> dict[str, list[float] | list[int]]:
+    terms = set(tokenize(text))
+    pairs = sorted(
+        (index["token_to_index"][term], 1.0)
+        for term in terms
+        if term in index["token_to_index"]
+    )
+    return {"indices": [value[0] for value in pairs], "values": [value[1] for value in pairs]}
+
+
+def prepare_database(project_root: Path, source_path: Path) -> dict[str, Any]:
+    overrides = read_json(project_root / "configs" / "technique_overrides.json")
+    source_records = read_json(source_path)
+    records = apply_overrides(source_records, overrides)
+    validation = validate_database(records)
+    if validation["errors"]:
+        raise ValueError("Database validation failed:\n- " + "\n- ".join(validation["errors"]))
+
+    database_path = project_root / "artifacts" / "attack" / "attack_final.mapping.json"
+    documents_path = project_root / "artifacts" / "retrieval" / "technique_documents.jsonl"
+    procedures_path = project_root / "artifacts" / "retrieval" / "procedure_documents.jsonl"
+    bm25_path = project_root / "artifacts" / "retrieval" / "bm25_index.json"
+    manifest_path = project_root / "artifacts" / "attack" / "index_manifest.json"
+    write_json(database_path, records)
+    documents = [build_document(item) for item in records]
+    write_jsonl(documents_path, documents)
+
+    procedure_documents: list[dict[str, Any]] = []
+    for item in records:
+        for order, procedure in enumerate(item.get("procedure_examples", [])):
+            procedure_documents.append({
+                "technique_id": item["technique_id"],
+                "procedure_order": order,
+                "entity_id": procedure.get("entity_id"),
+                "entity_name": procedure.get("entity_name"),
+                "text": procedure.get("behavior_summary") or procedure.get("procedure_description") or "",
+                "source": procedure.get("source"),
+            })
+    write_jsonl(procedures_path, procedure_documents)
+    bm25 = build_bm25_index(documents)
+    write_json(bm25_path, bm25)
+
+    attack_versions = sorted({(item.get("source_metadata") or {}).get("attack_version") for item in records})
+    revision_path = project_root.parent / "tei" / "models--basel--ATTACK-BERT" / "refs" / "main"
+    revision = revision_path.read_text(encoding="utf-8").strip() if revision_path.is_file() else "unknown"
+    manifest = {
+        "index_version": "1.0.0",
+        "attack_schema_version": records[0].get("schema_version"),
+        "attack_version": attack_versions[0] if len(attack_versions) == 1 else attack_versions,
+        "source_attack_final_sha256": sha256_file(source_path),
+        "attack_final_sha256": sha256_file(database_path),
+        "embedding_model": "basel/ATTACK-BERT",
+        "embedding_model_revision": revision,
+        "sparse_method": "bm25",
+        "document_builder_version": "1.0.0",
+        "technique_count": len(records),
+        "procedure_count": len(procedure_documents),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "validation_warnings": validation["warnings"],
+    }
+    write_json(manifest_path, manifest)
+    return manifest
+
+
+========== configs\technique_overrides.json ==========
+
+{}
+
+
+========== tests\test_normalization.py ==========
+
+from __future__ import annotations
+
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.normalization import normalize_alert  # noqa: E402
+
+
+class NormalizationTests(unittest.TestCase):
+    def test_input_is_not_modified_and_volatile_fields_are_not_rendered(self) -> None:
+        source = {
+            "alert_id": "volatile-id",
+            "event_time": "2026-01-01T00:00:00Z",
+            "producer": {"rule_name": "Internal port scan"},
+            "event": {"type": "network_scan", "action": "scan"},
+            "network": {"flow_id": "123"},
+        }
+        original = copy.deepcopy(source)
+        result = normalize_alert(source)
+        text = result["derived"]["retrieval_text"]
+        self.assertEqual(source, original)
+        self.assertNotIn("volatile-id", text)
+        self.assertNotIn("2026-01-01", text)
+        self.assertNotIn("123", text)
+
+    def test_n8n_body_wrapper_is_accepted(self) -> None:
+        result = normalize_alert({"body": {"producer": {"rule_name": "Scan"}, "event": {"type": "network_scan"}}})
+        self.assertIn("IDS rule: Scan", result["derived"]["retrieval_text"])
+
+    def test_soc_v2_wazuh_alert_gets_behavior_semantics(self) -> None:
+        payload = {
+            "_source": {
+                "rule": {"description": "SOC v2 detection"},
+                "data": {
+                    "event_type": "alert",
+                    "direction": "to_server",
+                    "app_proto": "http",
+                    "alert": {"signature": "SOC LAB V2 periodic HTTP beacon"},
+                    "http": {"http_method": "POST", "url": "/telemetry", "status": 200},
+                },
+            }
+        }
+        result = normalize_alert(payload)
+        self.assertIn("SOC LAB V2 periodic HTTP beacon", result["producer"]["rule_name"])
+        self.assertEqual(result["event"]["type"], "network_communication")
+        self.assertEqual(result["event"]["action"], "connect")
+        self.assertEqual(result["network"]["direction"], "to_server")
+        self.assertEqual(result["target"]["type"], "application")
+
+    def test_suricata_rule_identity_and_mitre_metadata_are_preserved(self) -> None:
+        payload = {
+            "rule": {"id": "86601", "description": "Generic Suricata ingestion"},
+            "data": {
+                "app_proto": "http",
+                "alert": {
+                    "signature_id": 1002036,
+                    "signature": "LAB Repeated JSON Credential Guesses",
+                    "metadata": {
+                        "mitre_tactic_id": ["TA0006"],
+                        "mitre_technique_id": ["T1110.001"],
+                    },
+                },
+            },
+        }
+
+        result = normalize_alert(payload)
+
+        self.assertEqual(1002036, result["producer"]["rule_id"])
+        self.assertEqual("86601", result["producer"]["collector_rule_id"])
+        self.assertEqual(["TA0006"], result["mitre"]["tactic_ids"])
+        self.assertEqual(["T1110.001"], result["mitre"]["technique_ids"])
+        self.assertEqual("sensor_rule_metadata", result["mitre"]["source"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+========== tests\test_rule_engine.py ==========
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.evidence import evaluate_evidence, rule_matches  # noqa: E402
+
+
+class RuleEngineTests(unittest.TestCase):
+    alert = {
+        "producer": {"rule_name": "ET SCAN Suspicious inbound traffic"},
+        "event": {"action": "scan", "count": 12},
+        "target": {"port": 80},
+    }
+
+    def test_all_supported_operators(self) -> None:
+        cases = [
+            ({"field": "event.action", "operator": "equals", "value": "SCAN"}, True),
+            ({"field": "producer.rule_name", "operator": "contains_any", "value": ["inbound", "other"]}, True),
+            ({"field": "target.port", "operator": "exists", "value": True}, True),
+            ({"field": "target.port", "operator": "in", "value": [80, 443]}, True),
+            ({"field": "event.count", "operator": "greater_than_or_equal", "value": 10}, True),
+            ({"field": "producer.rule_name", "operator": "matches_regex", "value": r"ET\s+SCAN"}, True),
+            ({"field": "event.missing", "operator": "exists", "value": False}, True),
+        ]
+        for rule, expected in cases:
+            with self.subTest(rule=rule):
+                self.assertEqual(expected, rule_matches(rule, self.alert))
+
+    def test_required_is_boolean_and_does_not_add_to_score(self) -> None:
+        payload = {
+            "required_evidence": [
+                {
+                    "rule_id": "REQ-001",
+                    "field": "event.action",
+                    "operator": "equals",
+                    "value": "scan",
+                    "weight": 1.0,
+                }
+            ],
+            "positive_evidence": [
+                {
+                    "rule_id": "POS-001",
+                    "field": "target.port",
+                    "operator": "equals",
+                    "value": 80,
+                    "weight": 0.25,
+                }
+            ],
+            "negative_evidence": [],
+            "exclusion_indicators": [],
+        }
+        result = evaluate_evidence(payload, self.alert)
+        self.assertTrue(result["required_passed"])
+        self.assertEqual(0.25, result["raw_evidence_score"])
+        self.assertEqual(1.0, result["evidence_score"])
+
+    def test_event_fields_still_act_as_required_gates(self) -> None:
+        payload = {
+            "required_evidence": [
+                {
+                    "rule_id": "REQ-EVENT-001",
+                    "field": "event.type",
+                    "operator": "equals",
+                    "value": "network_scan",
+                    "weight": 0.0,
+                }
+            ],
+            "positive_evidence": [],
+            "negative_evidence": [],
+            "exclusion_indicators": [],
+        }
+        result = evaluate_evidence(payload, self.alert)
+        self.assertFalse(result["required_passed"])
+        self.assertFalse(result["valid"])
+
+    def test_candidate_requires_a_matching_event_signal(self) -> None:
+        payload = {
+            "required_evidence": [],
+            "positive_evidence": [
+                {
+                    "rule_id": "POS-EVENT-001",
+                    "field": "event.type",
+                    "operator": "equals",
+                    "value": "network_scan",
+                    "weight": 0.4,
+                }
+            ],
+            "negative_evidence": [],
+            "exclusion_indicators": [],
+        }
+        result = evaluate_evidence(payload, self.alert)
+        self.assertTrue(result["required_passed"])
+        self.assertFalse(result["event_signal_present"])
+        self.assertFalse(result["valid"])
+        self.assertEqual(0.0, result["evidence_score"])
+
+    def test_matching_positive_event_field_opens_candidate_gate(self) -> None:
+        payload = {
+            "required_evidence": [],
+            "positive_evidence": [
+                {
+                    "rule_id": "POS-EVENT-001",
+                    "field": "event.action",
+                    "operator": "equals",
+                    "value": "scan",
+                    "weight": 0.4,
+                }
+            ],
+            "negative_evidence": [],
+            "exclusion_indicators": [],
+        }
+
+        result = evaluate_evidence(payload, self.alert)
+
+        self.assertTrue(result["event_signal_present"])
+        self.assertTrue(result["valid"])
+
+    def test_other_required_fields_still_act_as_gates(self) -> None:
+        payload = {
+            "required_evidence": [
+                {
+                    "rule_id": "REQ-PROTOCOL-001",
+                    "field": "network.application_protocol",
+                    "operator": "equals",
+                    "value": "dns",
+                    "weight": 0.0,
+                }
+            ],
+            "positive_evidence": [],
+            "negative_evidence": [],
+            "exclusion_indicators": [],
+        }
+        result = evaluate_evidence(payload, self.alert)
+        self.assertFalse(result["required_passed"])
+        self.assertFalse(result["valid"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

@@ -1,0 +1,87 @@
+{
+  "standard": {
+    "alerts": 43,
+    "mapped": 11,
+    "status_distribution": {
+      "insufficient_evidence": 32,
+      "mapped": 11
+    },
+    "reranker_pairs": 860,
+    "mean_latency_ms": 11960.716069767443,
+    "p50_latency_ms": 11639.516,
+    "p95_latency_ms": 12626.0271,
+    "p99_latency_ms": 18403.842039999985,
+    "mean_retrieval_ms": 6485.932325581395,
+    "mean_reranking_ms": 5472.998534883721,
+    "total_latency_ms": 514310.791
+  },
+  "evidence_guided": {
+    "alerts": 43,
+    "mapped": 38,
+    "status_distribution": {
+      "mapped": 38,
+      "insufficient_evidence": 5
+    },
+    "reranker_pairs": 57,
+    "mean_latency_ms": 8312.843348837208,
+    "p50_latency_ms": 8464.114,
+    "p95_latency_ms": 8907.8045,
+    "p99_latency_ms": 9332.345599999999,
+    "mean_retrieval_ms": 6428.773162790698,
+    "mean_reranking_ms": 1882.4073488372094,
+    "total_latency_ms": 357452.264
+  },
+  "evidence_guided_dual_cache": {
+    "alerts": 43,
+    "mapped": 38,
+    "status_distribution": {
+      "mapped": 38,
+      "insufficient_evidence": 5
+    },
+    "reranker_pairs": 57,
+    "mean_latency_ms": 2200.5485813953487,
+    "p50_latency_ms": 7.556,
+    "p95_latency_ms": 9058.0667,
+    "p99_latency_ms": 9244.163859999999,
+    "mean_retrieval_ms": 1684.0674418604651,
+    "mean_reranking_ms": 514.2785116279069,
+    "total_latency_ms": 94623.589
+  },
+  "cache_stats": {
+    "size": 11,
+    "capacity": 512,
+    "hits": 32,
+    "misses": 11,
+    "evictions": 0,
+    "hit_rate": 0.7441860465116279
+  },
+  "reranker_cache_stats": {
+    "size": 10,
+    "capacity": 512,
+    "hits": 28,
+    "misses": 10,
+    "evictions": 0,
+    "hit_rate": 0.7368421052631579
+  },
+  "actual_inference_pairs": 17,
+  "actual_inference_calls": 10,
+  "timing_breakdown_ms": {
+    "copy_ms": 3.507800167426467,
+    "external_call_ms": 94634.69729968347,
+    "write_ms": 11.346600018441677,
+    "print_ms": 105.04829976707697,
+    "loop_ms": 94757.05879926682
+  },
+  "measured_wall_ms": 94763.14210006967,
+  "mapping_consistency": 1.0,
+  "mapping_differences": [],
+  "score_differences": [],
+  "hit_latency_ms": {
+    "mean_retrieval": 3.8384062500000002,
+    "mean_total": 6.81659375
+  },
+  "miss_latency_ms": {
+    "mean_retrieval": 6572.006454545454,
+    "mean_total": 8582.314363636364
+  }
+}

@@ -53,3 +53,90 @@ reports/**/raw_results/
 reports/**/checkpoints/
 reports/**/snapshots/
 reports/**/archive/
+
+# SIEM LAB v1.3.1 local development files
+
+/backups/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.template
+**/n8n-integration.env
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Python runtime
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Mapper backup files
+**/*.bak
+**/*.backup
+**/pipeline_before_*.py
+
+# Endpoint raw telemetry
+/enpoint/dataset/sysmon_alerts.json
+/enpoint/dataset/suricata_sample.json
+/enpoint/dataset/*.jsonl
+/enpoint/dataset/*.txt
+
+# Sysmon binaries
+/enpoint/Sysmon/*.exe
+/enpoint/Sysmon/*.zip
+
+# Sensitive logs and captures
+*.log
+*.evtx
+*.pcap
+*.pcapng
+
+# Model weights
+*.safetensors
+*.gguf
+*.pt
+*.pth
+pytorch_model.bin
+
+
+# Local v1.3.1 development artifacts
+/backups/
+.env
+.env.*
+!.env.example
+!.env.template
+!.env.*.example
+**/n8n-integration.env
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+*.bak
+*.backup
+
+/enpoint/dataset/*
+/enpoint/Sysmon/*.exe
+/enpoint/Sysmon/*.zip
+
+*.log
+*.evtx
+*.pcap
+*.pcapng
+*.pem
+*.key
+*.pfx
+*.p12
+*.safetensors
+*.gguf
+*.pt
+*.pth
+pytorch_model.bin
+

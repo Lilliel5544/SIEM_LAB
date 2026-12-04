@@ -1,0 +1,27 @@
+services:
+  mapper-api:
+    build:
+      context: ./mitre-mapping-dev
+      dockerfile: Dockerfile
+
+    environment:
+      QDRANT_URL: "http://qdrant:6333"
+      EMBEDDING_URL: "http://embedding-api:80"
+      RERANKER_URL: "http://reranker-api:8001"
+
+      QDRANT_COLLECTION: "attack_techniques_v131"
+
+      LOCAL_FALLBACK: "false"
+      MAPPING_MODE: "independent"
+      RERANK_MODE: "evidence_guided"
+
+      RETRIEVAL_CACHE_ENABLED: "true"
+      RETRIEVAL_CACHE_SIZE: "512"
+
+      RERANKER_CACHE_ENABLED: "true"
+      RERANKER_CACHE_SIZE: "512"
+      RERANKER_MODEL_REVISION: "c5ee24cb16019beea0893ab7796b1df96625c6b8"
+
+      SINGLEFLIGHT_ENABLED: "false"
+
+      REQUEST_TIMEOUT: "180"

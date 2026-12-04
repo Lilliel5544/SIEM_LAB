@@ -13,7 +13,7 @@ services:
     volumes:
       - ./tei:/data
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     command: ["--model-id", "basel/ATTACK-BERT", "--port", "80"]
     networks:
       soc-network:
@@ -26,7 +26,7 @@ services:
     image: qdrant/qdrant:latest
     container_name: qdrant-db
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
     volumes:
       - ./qdrant:/qdrant/storage
     networks:
@@ -40,7 +40,7 @@ services:
     image: docker.n8n.io/n8nio/n8n:latest
     container_name: n8n-orchestrator
     ports:
-      - "5678:5678"
+      - "127.0.0.1:5678:5678"
     environment:
       - N8N_HOST=localhost
       - N8N_PORT=5678
@@ -49,6 +49,7 @@ services:
       - MAPPER_API_KEY=${MAPPER_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - DEEPSEEK_API_KEY_NCKH=${DEEPSEEK_API_KEY_NCKH:-}
     volumes:
       - ./n8n:/home/node/.n8n
     networks:
@@ -69,9 +70,9 @@ services:
     environment:
       RERANKER_MODEL: cross-encoder/ms-marco-MiniLM-L-6-v2
       RERANKER_REVISION: c5ee24cb16019beea0893ab7796b1df96625c6b8
-      HF_HUB_OFFLINE: "1"
+      HF_HUB_OFFLINE: "0"
     ports:
-      - "8082:8001"
+      - "127.0.0.1:8082:8001"
     volumes:
       - ./tei/reranker:/models
     networks:
@@ -110,7 +111,7 @@ services:
       dockerfile: Dockerfile
     container_name: mitre-mapper
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       QDRANT_URL: http://qdrant:6333
       EMBEDDING_URL: http://embedding-api:80
@@ -134,3 +135,5 @@ services:
       timeout: 5s
       retries: 20
     restart: unless-stopped
+
+

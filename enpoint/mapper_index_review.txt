@@ -1,0 +1,844 @@
+﻿
+
+========== schemas\attack.schema.json ==========
+
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.soc/schemas/attack.schema.json",
+  "title": "Mapping-ready ATT&CK technique database",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "required": [
+      "schema_version",
+      "technique_id",
+      "name",
+      "description",
+      "behavioral_indicators",
+      "retrieval_keywords",
+      "required_evidence",
+      "positive_evidence",
+      "negative_evidence",
+      "exclusion_indicators",
+      "source_metadata"
+    ],
+    "properties": {
+      "technique_id": {"type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$"},
+      "name": {"type": "string", "minLength": 1},
+      "retrieval_text": {"type": "string"},
+      "required_evidence": {"type": "array"},
+      "positive_evidence": {"type": "array"},
+      "negative_evidence": {"type": "array"},
+      "exclusion_indicators": {"type": "array"}
+    },
+    "additionalProperties": true
+  }
+}
+
+
+========== src\mitre_mapper\clients.py ==========
+
+from __future__ import annotations
+
+import json
+import math
+import urllib.error
+import urllib.request
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from .database import build_query_vector, read_json, read_jsonl, tokenize
+from .settings import Settings
+
+
+class ServiceError(RuntimeError):
+    pass
+
+
+def request_json(method: str, url: str, payload: Any = None, timeout: float = 60) -> Any:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+            return json.loads(body) if body else None
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        detail = ""
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            except Exception:
+                pass
+        raise ServiceError(f"{method} {url} failed: {exc}. {detail}".strip()) from exc
+
+
+def probe_http(url: str, timeout: float = 5) -> Any:
+    """Require a successful HTTP response without assuming a JSON body."""
+    request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        raise ServiceError(f"GET {url} failed: {exc}") from exc
+
+    if not body:
+        return None
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body.decode("utf-8", errors="replace")[:300]
+
+
+class EmbeddingClient:
+    def __init__(self, url: str, timeout: float = 60):
+        self.url = url.rstrip("/")
+        self.timeout = timeout
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        response = request_json(
+            "POST",
+            f"{self.url}/embed",
+            {"inputs": texts, "normalize": True, "truncate": True},
+            self.timeout,
+        )
+        if not isinstance(response, list) or not response or not isinstance(response[0], list):
+            raise ServiceError(f"Unexpected TEI response: {str(response)[:300]}")
+        return response
+
+
+class QdrantClient:
+    def __init__(self, url: str, collection: str, timeout: float = 60):
+        self.url = url.rstrip("/")
+        self.collection = collection
+        self.timeout = timeout
+
+    def collection_info(self) -> dict[str, Any] | None:
+        try:
+            return request_json("GET", f"{self.url}/collections/{self.collection}", timeout=self.timeout)
+        except ServiceError as exc:
+            if "404" in str(exc):
+                return None
+            raise
+
+    def create_collection(self, dense_size: int, recreate: bool = False) -> None:
+        existing = self.collection_info()
+        if existing and recreate:
+            request_json("DELETE", f"{self.url}/collections/{self.collection}", timeout=self.timeout)
+            existing = None
+        if existing:
+            config = (((existing.get("result") or {}).get("config") or {}).get("params") or {})
+            dense = (config.get("vectors") or {}).get("dense") or {}
+            if dense.get("size") not in (None, dense_size):
+                raise ServiceError(
+                    f"Collection {self.collection} uses dense size {dense.get('size')}, expected {dense_size}. "
+                    "Run the build script with --recreate."
+                )
+            return
+        request_json(
+            "PUT",
+            f"{self.url}/collections/{self.collection}",
+            {
+                "vectors": {"dense": {"size": dense_size, "distance": "Cosine"}},
+                "sparse_vectors": {"sparse": {"index": {"on_disk": False}}},
+                "on_disk_payload": True,
+            },
+            self.timeout,
+        )
+
+    def upsert(self, points: list[dict[str, Any]]) -> None:
+        request_json(
+            "PUT",
+            f"{self.url}/collections/{self.collection}/points?wait=true",
+            {"points": points},
+            self.timeout,
+        )
+
+    def query(self, vector: Any, using: str, limit: int) -> list[dict[str, Any]]:
+        response = request_json(
+            "POST",
+            f"{self.url}/collections/{self.collection}/points/query",
+            {"query": vector, "using": using, "limit": limit, "with_payload": True},
+            self.timeout,
+        )
+        result = response.get("result", {}) if isinstance(response, dict) else {}
+        if isinstance(result, list):
+            return result
+        return result.get("points", [])
+
+
+def point_id(technique_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://attack.mitre.org/techniques/{technique_id}"))
+
+
+def build_qdrant_index(settings: Settings, recreate: bool = False) -> dict[str, Any]:
+    documents = read_jsonl(settings.documents_path)
+    bm25 = read_json(settings.bm25_path)
+    manifest = read_json(settings.manifest_path)
+    embeddings = EmbeddingClient(settings.embedding_url, settings.request_timeout).embed(
+        [document["dense_text"] for document in documents]
+    )
+    if len(embeddings) != len(documents):
+        raise ServiceError("Embedding count differs from document count")
+    dense_size = len(embeddings[0])
+    qdrant = QdrantClient(settings.qdrant_url, settings.collection_name, settings.request_timeout)
+    qdrant.create_collection(dense_size, recreate=recreate)
+    points = []
+    for document, dense in zip(documents, embeddings):
+        technique_id = document["technique_id"]
+        payload = dict(document["payload"])
+        payload.update({
+            "sparse_text": document["sparse_text"],
+            "index_version": manifest["index_version"],
+            "attack_final_sha256": manifest["attack_final_sha256"],
+        })
+        points.append({
+            "id": point_id(technique_id),
+            "vector": {"dense": dense, "sparse": bm25["document_vectors"][technique_id]},
+            "payload": payload,
+        })
+    for start in range(0, len(points), 32):
+        qdrant.upsert(points[start : start + 32])
+    return {
+        "collection": settings.collection_name,
+        "points": len(points),
+        "dense_size": dense_size,
+        "index_version": manifest["index_version"],
+    }
+
+
+def _normalize(scores: dict[str, float]) -> dict[str, float]:
+    if not scores:
+        return {}
+    low, high = min(scores.values()), max(scores.values())
+    if math.isclose(low, high):
+        return {key: 1.0 for key in scores}
+    return {key: (value - low) / (high - low) for key, value in scores.items()}
+
+
+def _matched_terms(query: str, sparse_text: str, limit: int = 12) -> list[str]:
+    query_terms = set(tokenize(query))
+    document_terms = set(tokenize(sparse_text))
+    return sorted(query_terms & document_terms)[:limit]
+
+
+class HybridRetriever:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.documents = read_jsonl(settings.documents_path)
+        self.by_id = {document["technique_id"]: document for document in self.documents}
+        self.bm25 = read_json(settings.bm25_path)
+        self.embedding = EmbeddingClient(settings.embedding_url, settings.request_timeout)
+        self.qdrant = QdrantClient(settings.qdrant_url, settings.collection_name, settings.request_timeout)
+
+    def retrieve(self, text: str, dense_limit: int = 30, sparse_limit: int = 30, fusion_limit: int = 20) -> tuple[list[dict[str, Any]], list[str]]:
+        degraded: list[str] = []
+        try:
+            dense_vector = self.embedding.embed([text])[0]
+            sparse_vector = build_query_vector(text, self.bm25)
+            dense_points = self.qdrant.query(dense_vector, "dense", dense_limit)
+            sparse_points = self.qdrant.query(sparse_vector, "sparse", sparse_limit) if sparse_vector["indices"] else []
+            dense_raw = {point["payload"]["technique_id"]: float(point["score"]) for point in dense_points}
+            sparse_raw = {point["payload"]["technique_id"]: float(point["score"]) for point in sparse_points}
+        except ServiceError as exc:
+            if not self.settings.local_fallback:
+                raise
+            degraded.append(f"local_retrieval_fallback: {exc}")
+            sparse_raw, dense_raw = self._local_scores(text)
+
+        dense_scores = _normalize(dense_raw)
+        sparse_scores = _normalize(sparse_raw)
+        candidates = []
+        for technique_id in set(dense_scores) | set(sparse_scores):
+            document = self.by_id.get(technique_id)
+            if not document:
+                continue
+            fusion = (
+                self.settings.dense_weight * dense_scores.get(technique_id, 0.0)
+                + self.settings.sparse_weight * sparse_scores.get(technique_id, 0.0)
+            )
+            candidates.append({
+                "technique_id": technique_id,
+                "name": document["name"],
+                "dense_score": round(dense_scores.get(technique_id, 0.0), 6),
+                "bm25_score": round(sparse_scores.get(technique_id, 0.0), 6),
+                "fusion_score": round(fusion, 6),
+                "matched_terms": _matched_terms(text, document["sparse_text"]),
+                "document": document,
+            })
+        candidates.sort(key=lambda value: (-value["fusion_score"], value["technique_id"]))
+        for rank, candidate in enumerate(candidates, 1):
+            candidate["rank_before_rerank"] = rank
+        return candidates[:fusion_limit], degraded
+
+    def _local_scores(self, text: str) -> tuple[dict[str, float], dict[str, float]]:
+        query_vector = build_query_vector(text, self.bm25)
+        query_weights = dict(zip(query_vector["indices"], query_vector["values"]))
+        query_terms = Counter(tokenize(text))
+        sparse_scores: dict[str, float] = {}
+        dense_scores: dict[str, float] = {}
+        for document in self.documents:
+            technique_id = document["technique_id"]
+            vector = self.bm25["document_vectors"][technique_id]
+            sparse_scores[technique_id] = sum(
+                value * query_weights.get(index, 0.0)
+                for index, value in zip(vector["indices"], vector["values"])
+            )
+            document_terms = Counter(tokenize(document["dense_text"]))
+            numerator = sum(query_terms[term] * document_terms[term] for term in query_terms)
+            qnorm = math.sqrt(sum(value * value for value in query_terms.values()))
+            dnorm = math.sqrt(sum(value * value for value in document_terms.values()))
+            dense_scores[technique_id] = numerator / (qnorm * dnorm) if qnorm and dnorm else 0.0
+        return sparse_scores, dense_scores
+
+
+class CrossEncoderReranker:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    def rerank(self, alert_text: str, candidates: list[dict[str, Any]], limit: int = 5) -> tuple[list[dict[str, Any]], list[str], str]:
+        if not candidates:
+            return [], [], "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        texts = [candidate["document"]["dense_text"] for candidate in candidates]
+        degraded: list[str] = []
+        try:
+            response = request_json(
+                "POST",
+                f"{self.settings.reranker_url}/rerank",
+                {"query": alert_text, "texts": texts, "raw_scores": False},
+                self.settings.request_timeout,
+            )
+            rows = response.get("results", response) if isinstance(response, dict) else response
+            if not isinstance(rows, list):
+                raise ServiceError(f"Unexpected reranker response: {str(response)[:300]}")
+            raw_by_index = {int(row["index"]): float(row.get("score", row.get("raw_score"))) for row in rows}
+            normalized = _normalize({str(index): score for index, score in raw_by_index.items()})
+            for index, candidate in enumerate(candidates):
+                candidate["reranker_raw_score"] = raw_by_index.get(index, 0.0)
+                candidate["reranker_score"] = normalized.get(str(index), 0.0)
+            if isinstance(response, dict):
+                model_version = f"{response.get('model', 'cross-encoder/ms-marco-MiniLM-L-6-v2')}@{response.get('revision', 'unknown')}"
+            else:
+                model_version = "cross-encoder/ms-marco-MiniLM-L-6-v2@unknown"
+        except (ServiceError, KeyError, TypeError, ValueError) as exc:
+            if not self.settings.local_fallback:
+                raise ServiceError(str(exc)) from exc
+            degraded.append(f"lexical_reranker_fallback: {exc}")
+            query_terms = set(tokenize(alert_text))
+            for candidate in candidates:
+                document_terms = set(tokenize(candidate["document"]["dense_text"]))
+                overlap = len(query_terms & document_terms) / max(len(query_terms), 1)
+                candidate["reranker_raw_score"] = overlap
+                candidate["reranker_score"] = min(
+                    1.0, 0.55 * candidate["fusion_score"] + 0.45 * overlap,
+                )
+            model_version = "lexical-fallback-1.0.0"
+        candidates.sort(key=lambda value: (-value["reranker_score"], value["rank_before_rerank"]))
+        for rank, candidate in enumerate(candidates, 1):
+            candidate["rank_after_rerank"] = rank
+            candidate["reranker_score"] = round(candidate["reranker_score"], 6)
+        return candidates[:limit], degraded, model_version
+
+
+========== src\mitre_mapper\settings.py ==========
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    project_root: Path
+    database_path: Path
+    documents_path: Path
+    bm25_path: Path
+    manifest_path: Path
+    qdrant_url: str
+    embedding_url: str
+    reranker_url: str
+    collection_name: str
+    request_timeout: float
+    dense_weight: float
+    sparse_weight: float
+    retrieval_weight: float
+    reranker_weight: float
+    evidence_weight: float
+    decision_threshold: float
+    uncertainty_margin: float
+    local_fallback: bool
+    api_key: str
+
+    @classmethod
+    def load(cls, project_root: Path | None = None) -> "Settings":
+        root = (project_root or PROJECT_ROOT).resolve()
+        config_path = root / "configs" / "settings.json"
+        raw: dict[str, Any] = {}
+        if config_path.exists():
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+
+        def path_env(name: str, default: str) -> Path:
+            value = Path(os.getenv(name, default))
+            return value if value.is_absolute() else root / value
+
+        return cls(
+            project_root=root,
+            database_path=path_env("ATTACK_DB_PATH", raw.get("database_path", "artifacts/attack/attack_final.mapping.json")),
+            documents_path=path_env("DOCUMENTS_PATH", raw.get("documents_path", "artifacts/retrieval/technique_documents.jsonl")),
+            bm25_path=path_env("BM25_PATH", raw.get("bm25_path", "artifacts/retrieval/bm25_index.json")),
+            manifest_path=path_env("MANIFEST_PATH", raw.get("manifest_path", "artifacts/attack/index_manifest.json")),
+            qdrant_url=os.getenv("QDRANT_URL", raw.get("qdrant_url", "http://localhost:6333")).rstrip("/"),
+            embedding_url=os.getenv("EMBEDDING_URL", raw.get("embedding_url", "http://localhost:8080")).rstrip("/"),
+            reranker_url=os.getenv("RERANKER_URL", raw.get("reranker_url", "http://localhost:8082")).rstrip("/"),
+            collection_name=os.getenv("QDRANT_COLLECTION", raw.get("collection_name", "attack_techniques_v1")),
+            request_timeout=float(os.getenv("REQUEST_TIMEOUT", raw.get("request_timeout", 60))),
+            dense_weight=float(raw.get("dense_weight", 0.6)),
+            sparse_weight=float(raw.get("sparse_weight", 0.4)),
+            retrieval_weight=float(raw.get("retrieval_weight", 0.3)),
+            reranker_weight=float(raw.get("reranker_weight", 0.5)),
+            evidence_weight=float(raw.get("evidence_weight", 0.2)),
+            decision_threshold=float(raw.get("decision_threshold", 0.55)),
+            uncertainty_margin=float(raw.get("uncertainty_margin", 0.07)),
+            local_fallback=_env_bool("LOCAL_FALLBACK", bool(raw.get("local_fallback", True))),
+            api_key=os.getenv("MAPPER_API_KEY", ""),
+        )
+
+
+========== src\mitre_mapper\baselines\sanitize.py ==========
+
+"""Remove ATT&CK identifier leakage from alert inputs.
+
+The baselines must judge behavior from observable alert fields, not from
+MITRE metadata that a sensor rule may already declare. This module strips:
+
+* every field whose key mentions ``mitre``;
+* explicit tactic/technique fields such as ``mitre_technique_id`` or ``tactic``;
+* ATT&CK-looking list items and tag values (``T1046``, ``TA0007``, ``attack.t1046``);
+* MITRE-labelled lines inside free text plus inline ATT&CK id tokens.
+
+Every removal is recorded so the benchmark manifest can prove no leakage.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+
+SANITIZER_VERSION = "1.0.0"
+
+ATTACK_ID_IN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:T\d{4}(?:\.\d{3})?|TA\d{4})(?![A-Za-z0-9])")
+ATTACK_ID_RE = re.compile(r"^(?:T\d{4}(?:\.\d{3})?|TA\d{4})$", re.IGNORECASE)
+MITRE_LABEL_RE = re.compile(r"\b(mitre|att&ck|attack)\b", re.IGNORECASE)
+
+SENSITIVE_KEYS = {
+    "tactic",
+    "tactics",
+    "tactic_id",
+    "tactic_ids",
+    "tacticid",
+    "tacticids",
+    "technique",
+    "techniques",
+    "technique_id",
+    "technique_ids",
+    "techniqueid",
+    "techniqueids",
+    "attack_pattern",
+    "attackpattern",
+    "attack_technique",
+    "attack_techniques",
+}
+
+
+def _normalize_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
+
+
+def is_sensitive_key(key: str) -> bool:
+    normalized = _normalize_key(key)
+    return "mitre" in normalized or normalized in SENSITIVE_KEYS
+
+
+def looks_like_attack_id(value: str) -> bool:
+    return bool(ATTACK_ID_RE.match(str(value).strip()))
+
+
+def looks_like_attack_tag(value: str) -> bool:
+    text = str(value).strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if looks_like_attack_id(text):
+        return True
+    if lowered.startswith("attack.") or lowered.startswith("mitre."):
+        return True
+    if "mitre" in lowered:
+        return True
+    return bool(ATTACK_ID_IN_TEXT_RE.search(text)) and len(text.split()) <= 4
+
+
+def _scrub_text(text: str, scrub_inline_ids: bool) -> tuple[str, list[str]]:
+    hits: list[str] = []
+    kept_lines: list[str] = []
+    for line in str(text).splitlines():
+        label = line.split(":", 1)[0] if ":" in line else ""
+        if label and MITRE_LABEL_RE.search(label):
+            hits.append(line.strip()[:200])
+            continue
+        kept_lines.append(line)
+    result = "\n".join(kept_lines)
+    if scrub_inline_ids:
+        def replace(match: re.Match[str]) -> str:
+            hits.append(match.group(0))
+            return ""
+
+        result = ATTACK_ID_IN_TEXT_RE.sub(replace, result)
+        result = re.sub(r"[ \t]{2,}", " ", result)
+        result = re.sub(r"\n{3,}", "\n\n", result)
+    return result, [hit for hit in hits if hit]
+
+
+def _preview(value: Any) -> Any:
+    if isinstance(value, str):
+        return value[:200]
+    try:
+        rendered = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        rendered = str(value)
+    return rendered[:200]
+
+
+def sanitize_alert(
+    alert: dict[str, Any], *, scrub_inline_ids: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return a cleaned alert and a report of every removed ATT&CK hint."""
+
+    removed_fields: list[dict[str, Any]] = []
+    scrubbed_values: list[dict[str, Any]] = []
+
+    def walk(value: Any, path: str) -> Any:
+        if isinstance(value, dict):
+            output: dict[str, Any] = {}
+            for key, item in value.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                if is_sensitive_key(key):
+                    removed_fields.append({
+                        "path": child_path,
+                        "key": str(key),
+                        "reason": "mitre_or_attack_field_name",
+                        "value_preview": _preview(item),
+                    })
+                    continue
+                output[key] = walk(item, child_path)
+            return output
+        if isinstance(value, list):
+            output_list: list[Any] = []
+            for index, item in enumerate(value):
+                child_path = f"{path}[{index}]"
+                if isinstance(item, str) and looks_like_attack_tag(item):
+                    removed_fields.append({
+                        "path": child_path,
+                        "key": "",
+                        "reason": "attack_identifier_list_item",
+                        "value_preview": _preview(item),
+                    })
+                    continue
+                output_list.append(walk(item, child_path))
+            return output_list
+        if isinstance(value, str):
+            cleaned, hits = _scrub_text(value, scrub_inline_ids)
+            if hits:
+                scrubbed_values.append({
+                    "path": path,
+                    "removed": hits,
+                    "value_preview": _preview(value),
+                })
+            return cleaned
+        return value
+
+    cleaned = walk(alert, "")
+    report = {
+        "sanitizer_version": SANITIZER_VERSION,
+        "removed_fields": removed_fields,
+        "scrubbed_values": scrubbed_values,
+        "counts": {
+            "removed_fields": len(removed_fields),
+            "scrubbed_values": len(scrubbed_values),
+        },
+    }
+    return cleaned, report
+
+
+========== scripts\prepare_database.py ==========
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.database import prepare_database  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate and build the mapping-ready ATT&CK database")
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=ROOT / "artifacts" / "attack" / "attack_final.mapping.json",
+        help=(
+            "Source ATT&CK mapping JSON. Defaults to the canonical enriched "
+            "snapshot in artifacts/attack."
+        ),
+    )
+    args = parser.parse_args()
+    manifest = prepare_database(ROOT, args.source.resolve())
+    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+========== scripts\build_qdrant_index.py ==========
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.clients import build_qdrant_index  # noqa: E402
+from mitre_mapper.settings import Settings  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Embed retrieval documents and index them in Qdrant")
+    parser.add_argument("--recreate", action="store_true", help="Delete and recreate only the configured mapping collection")
+    parser.add_argument("--wait", type=int, default=0, help="Retry service startup for this many seconds")
+    args = parser.parse_args()
+    deadline = time.monotonic() + args.wait
+    while True:
+        try:
+            result = build_qdrant_index(Settings.load(ROOT), recreate=args.recreate)
+            break
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"Services not ready ({exc}); retrying in 5 seconds...", file=sys.stderr, flush=True)
+            time.sleep(5)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+========== tests\test_database.py ==========
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.database import read_jsonl, validate_database  # noqa: E402
+
+
+class DatabaseTests(unittest.TestCase):
+    def test_mapping_database_is_valid(self) -> None:
+        records = json.loads((ROOT / "artifacts" / "attack" / "attack_final.mapping.json").read_text(encoding="utf-8"))
+        result = validate_database(records)
+        self.assertEqual([], result["errors"])
+        self.assertEqual(len(records), len({value["technique_id"] for value in records}))
+
+    def test_retrieval_documents_are_one_per_technique(self) -> None:
+        records = json.loads((ROOT / "artifacts" / "attack" / "attack_final.mapping.json").read_text(encoding="utf-8"))
+        documents = read_jsonl(ROOT / "artifacts" / "retrieval" / "technique_documents.jsonl")
+        self.assertEqual(len(records), len(documents))
+        self.assertTrue(all(value["dense_text"] and value["sparse_text"] for value in documents))
+
+    def test_missing_parent_is_a_warning_not_an_error(self) -> None:
+        records = [
+            {
+                "schema_version": "1.1.0",
+                "technique_id": "T1071.001",
+                "name": "Web Protocols",
+                "description": "Uses web protocols for command and control.",
+                "behavioral_indicators": ["HTTP command-and-control traffic"],
+                "retrieval_keywords": [],
+                "required_evidence": [],
+                "positive_evidence": [],
+                "negative_evidence": [],
+                "exclusion_indicators": [],
+                "parent_technique": {"technique_id": "T1071"},
+                "source_metadata": {
+                    "attack_version": "19.1",
+                    "source_url": "https://attack.mitre.org/techniques/T1071/001",
+                },
+            }
+        ]
+
+        result = validate_database(records)
+
+        self.assertEqual([], result["errors"])
+        self.assertIn(
+            "T1071.001: parent T1071 is outside the supported subset; "
+            "parent fallback is disabled for this technique",
+            result["warnings"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+========== tests\test_end_to_end.py ==========
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from mitre_mapper.pipeline import MappingPipeline  # noqa: E402
+from mitre_mapper.settings import Settings  # noqa: E402
+
+
+class EndToEndTests(unittest.TestCase):
+    @staticmethod
+    def offline_pipeline() -> MappingPipeline:
+        settings = replace(
+            Settings.load(ROOT),
+            qdrant_url="http://127.0.0.1:1",
+            embedding_url="http://127.0.0.1:1",
+            reranker_url="http://127.0.0.1:1",
+            request_timeout=0.1,
+            local_fallback=True,
+        )
+        return MappingPipeline(settings)
+
+    def test_scan_alert_maps_to_active_scanning(self) -> None:
+        payload = json.loads((ROOT.parent / "test alert scan CH.txt").read_text(encoding="utf-8-sig"))
+        result = self.offline_pipeline().map_alert(payload)
+        self.assertIn(result["mapping_status"], {"mapped", "uncertain"})
+        self.assertEqual("T1595", result["primary_mapping"]["technique_id"])
+        self.assertTrue(result["pipeline"]["degraded_modes"])
+
+    def test_internal_scan_maps_to_service_discovery(self) -> None:
+        payload = {
+            "producer": {"rule_name": "SOC internal port scan"},
+            "data_source": {"category": "network_traffic"},
+            "event": {"type": "network_scan", "action": "scan", "outcome": "unknown"},
+            "network": {"direction": "lateral"},
+            "target": {"type": "service", "port": 445},
+        }
+        result = self.offline_pipeline().map_alert(payload)
+        self.assertEqual("mapped", result["mapping_status"])
+        self.assertEqual("T1046", result["primary_mapping"]["technique_id"])
+
+    def test_benign_dns_alert_is_not_confidently_mapped(self) -> None:
+        payload = {
+            "producer": {"rule_name": "Benign DNS response"},
+            "data_source": {"category": "network_traffic"},
+            "event": {"type": "dns", "action": "query", "outcome": "success"},
+        }
+        result = self.offline_pipeline().map_alert(payload)
+        self.assertIn(result["mapping_status"], {"insufficient_evidence", "uncertain"})
+
+    def test_explicit_sensor_metadata_takes_precedence_over_retrieval(self) -> None:
+        pipeline = MappingPipeline.__new__(MappingPipeline)
+        pipeline.documents = {"T1110.001": {"name": "Password Guessing"}}
+        pipeline.manifest = {
+            "index_version": "test",
+            "attack_final_sha256": "test-sha256",
+        }
+        payload = {
+            "rule": {"id": "86601"},
+            "data": {
+                "alert": {
+                    "signature_id": 1002036,
+                    "signature": "LAB Repeated JSON Credential Guesses",
+                    "metadata": {
+                        "mitre_tactic_id": ["TA0006"],
+                        "mitre_technique_id": ["T1110.001"],
+                    },
+                },
+            },
+        }
+
+        result = pipeline.map_alert(payload)
+
+        self.assertEqual("mapped", result["mapping_status"])
+        self.assertEqual("sensor_rule_metadata", result["mapping_source"])
+        self.assertEqual("T1110.001", result["primary_mapping"]["technique_id"])
+        self.assertEqual("metadata-direct-1.0.0", result["pipeline"]["retriever_version"])
+        self.assertEqual(1002036, result["normalized_alert"]["producer"]["rule_id"])
+
+    def test_missing_or_undeclared_parent_does_not_create_fallback(self) -> None:
+        pipeline = MappingPipeline.__new__(MappingPipeline)
+        pipeline.documents = {}
+        evaluated = [
+            {
+                "technique_id": "T1071.001",
+                "valid": False,
+                "document": {"payload": {"parent_id": "T1071"}},
+            },
+            {
+                "technique_id": "T1046",
+                "valid": False,
+                "document": {"payload": {"parent_id": None}},
+            },
+        ]
+
+        pipeline._add_parent_fallbacks(evaluated, {})
+
+        self.assertEqual(["T1071.001", "T1046"], [item["technique_id"] for item in evaluated])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

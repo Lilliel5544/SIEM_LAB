@@ -6,9 +6,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/models
 
 WORKDIR /app
+
 COPY requirements-reranker.txt .
+
+RUN pip install --no-cache-dir torch \
+    --index-url https://download.pytorch.org/whl/cpu
+
 RUN pip install --no-cache-dir -r requirements-reranker.txt
+
 COPY src ./src
 
 EXPOSE 8001
+
 CMD ["uvicorn", "mitre_mapper.reranker_server:app", "--host", "0.0.0.0", "--port", "8001"]

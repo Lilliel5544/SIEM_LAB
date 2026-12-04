@@ -1,1 +1,802 @@
-{}
+{
+  "T1201": {
+    "schema_version": "1.1.0",
+    "name": "Password Policy Discovery",
+    "description": "Discovery of password policy settings, password requirements and account lockout policies.",
+    "tactics": [
+      {
+        "tactic_id": "TA0007",
+        "name": "Discovery"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Querying Windows password policy settings",
+      "Retrieving account lockout policy",
+      "Retrieving password length and expiration requirements",
+      "Executing net accounts or net1 accounts"
+    ],
+    "retrieval_keywords": [
+      "password policy discovery",
+      "net accounts",
+      "net.exe accounts",
+      "net1 accounts",
+      "net1.exe accounts",
+      "net accounts /domain",
+      "password age",
+      "minimum password length",
+      "account lockout policy",
+      "process execution",
+      "sysmon"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1201-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1201-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "net.exe",
+          "net1.exe"
+        ],
+        "weight": 0,
+        "reason": "Windows net utility was executed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1201-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+accounts(?:\\s+/domain)?\\s*$",
+        "weight": 0,
+        "reason": "Command matches a password policy query.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1201-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+accounts(?:\\s+/domain)?\\s*$",
+        "weight": 0.7,
+        "reason": "Command queries password policy.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1201-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": false,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1201/",
+      "enrichment_source": "manual_endpoint_extension"
+    }
+  },
+  "T1087": {
+    "schema_version": "1.1.0",
+    "name": "Account Discovery",
+    "description": "Discovery of existing user accounts.",
+    "tactics": [
+      {
+        "tactic_id": "TA0007",
+        "name": "Discovery"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Discovery of existing user accounts."
+    ],
+    "retrieval_keywords": [
+      "account discovery",
+      "account enumeration",
+      "net user",
+      "net1 user",
+      "domain account query"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1087-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "net.exe",
+          "net1.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+user(?:\\s+[^/\\s]+)?(?:\\s+/domain)?\\s*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1087-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+user(?:\\s+[^/\\s]+)?(?:\\s+/domain)?\\s*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": false,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1087/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "sub_techniques": [
+      {
+        "technique_id": "T1087.001"
+      }
+    ],
+    "confusable_techniques": [
+      {
+        "technique_id": "T1201",
+        "hard_negative": false
+      },
+      {
+        "technique_id": "T1033",
+        "hard_negative": false
+      }
+    ]
+  },
+  "T1087.001": {
+    "schema_version": "1.1.0",
+    "name": "Local Account",
+    "description": "Discovery of local Windows user accounts.",
+    "tactics": [
+      {
+        "tactic_id": "TA0007",
+        "name": "Discovery"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Discovery of local Windows user accounts."
+    ],
+    "retrieval_keywords": [
+      "local account discovery",
+      "local user enumeration",
+      "net user",
+      "net.exe user",
+      "net1.exe user",
+      "local administrator account"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1087.001-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087.001-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "net.exe",
+          "net1.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087.001-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+user(?:\\s+[^/\\s]+)?\\s*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1087.001-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?net1?(?:\\.exe)?\"?\\s+user(?:\\s+[^/\\s]+)?\\s*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1087.001-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": true,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1087/001/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "parent_technique": {
+      "technique_id": "T1087"
+    },
+    "confusable_techniques": [
+      {
+        "technique_id": "T1201",
+        "hard_negative": false
+      },
+      {
+        "technique_id": "T1033",
+        "hard_negative": false
+      }
+    ]
+  },
+  "T1059": {
+    "schema_version": "1.1.0",
+    "name": "Command and Scripting Interpreter",
+    "description": "Execution of commands through interpreters.",
+    "tactics": [
+      {
+        "tactic_id": "TA0002",
+        "name": "Execution"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Execution of commands through interpreters."
+    ],
+    "retrieval_keywords": [
+      "command execution",
+      "command interpreter",
+      "shell execution",
+      "scripting interpreter"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1059-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "cmd.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "(?:^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?cmd(?:\\.exe)?\"?\\s+(?:/[a-z]+\\s+)*/(?:c|k)\\s+\\S.*$|^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?\"?\\s+.*?(?:-command|-c|-file|-f|-encodedcommand|-enc)\\s+\\S.*$)",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1059-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "(?:^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?cmd(?:\\.exe)?\"?\\s+(?:/[a-z]+\\s+)*/(?:c|k)\\s+\\S.*$|^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?\"?\\s+.*?(?:-command|-c|-file|-f|-encodedcommand|-enc)\\s+\\S.*$)",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": false,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1059/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "sub_techniques": [
+      {
+        "technique_id": "T1059.001"
+      },
+      {
+        "technique_id": "T1059.003"
+      }
+    ]
+  },
+  "T1059.003": {
+    "schema_version": "1.1.0",
+    "name": "Windows Command Shell",
+    "description": "Execution of commands using Windows CMD.",
+    "tactics": [
+      {
+        "tactic_id": "TA0002",
+        "name": "Execution"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Execution of commands using Windows CMD."
+    ],
+    "retrieval_keywords": [
+      "windows command shell",
+      "cmd.exe",
+      "cmd.exe /c",
+      "cmd.exe /k",
+      "batch command",
+      "shell command execution"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1059.003-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.003-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "cmd.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.003-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?cmd(?:\\.exe)?\"?\\s+(?:/[a-z]+\\s+)*/(?:c|k)\\s+\\S.*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1059.003-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?cmd(?:\\.exe)?\"?\\s+(?:/[a-z]+\\s+)*/(?:c|k)\\s+\\S.*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.003-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": true,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1059/003/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "parent_technique": {
+      "technique_id": "T1059"
+    },
+    "confusable_techniques": [
+      {
+        "technique_id": "T1059.001",
+        "hard_negative": false
+      }
+    ]
+  },
+  "T1059.001": {
+    "schema_version": "1.1.0",
+    "name": "PowerShell",
+    "description": "Execution of PowerShell commands or scripts.",
+    "tactics": [
+      {
+        "tactic_id": "TA0002",
+        "name": "Execution"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Execution of PowerShell commands or scripts."
+    ],
+    "retrieval_keywords": [
+      "powershell execution",
+      "powershell.exe",
+      "pwsh.exe",
+      "powershell command",
+      "powershell script"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1059.001-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.001-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.001-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?\"?\\s+.*?(?:-command|-c|-file|-f|-encodedcommand|-enc)\\s+\\S.*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1059.001-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?\"?\\s+.*?(?:-command|-c|-file|-f|-encodedcommand|-enc)\\s+\\S.*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1059.001-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": true,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1059/001/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "parent_technique": {
+      "technique_id": "T1059"
+    },
+    "confusable_techniques": [
+      {
+        "technique_id": "T1059.003",
+        "hard_negative": false
+      }
+    ]
+  },
+  "T1033": {
+    "schema_version": "1.1.0",
+    "name": "System Owner/User Discovery",
+    "description": "Discovery of the current user identity.",
+    "tactics": [
+      {
+        "tactic_id": "TA0007",
+        "name": "Discovery"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Discovery of the current user identity."
+    ],
+    "retrieval_keywords": [
+      "system owner discovery",
+      "current user discovery",
+      "whoami",
+      "whoami.exe",
+      "user identity"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1033-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1033-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "whoami.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1033-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?whoami(?:\\.exe)?\"?(?:\\s+/(?:user|upn|fqdn|all))?\\s*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1033-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?whoami(?:\\.exe)?\"?(?:\\s+/(?:user|upn|fqdn|all))?\\s*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1033-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": false,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1033/",
+      "enrichment_source": "manual_endpoint_extension"
+    },
+    "confusable_techniques": [
+      {
+        "technique_id": "T1087",
+        "hard_negative": false
+      },
+      {
+        "technique_id": "T1087.001",
+        "hard_negative": false
+      }
+    ]
+  },
+  "T1082": {
+    "schema_version": "1.1.0",
+    "name": "System Information Discovery",
+    "description": "Discovery of operating system information.",
+    "tactics": [
+      {
+        "tactic_id": "TA0007",
+        "name": "Discovery"
+      }
+    ],
+    "platforms": [
+      "Windows"
+    ],
+    "data_sources": [
+      "Process"
+    ],
+    "behavioral_indicators": [
+      "Discovery of operating system information."
+    ],
+    "retrieval_keywords": [
+      "system information discovery",
+      "systeminfo",
+      "systeminfo.exe",
+      "operating system information",
+      "host information"
+    ],
+    "required_evidence": [
+      {
+        "rule_id": "T1082-REQ-001",
+        "field": "event.type",
+        "operator": "equals",
+        "value": "process_execution",
+        "weight": 0,
+        "reason": "Process execution was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1082-REQ-002",
+        "field": "process.name",
+        "operator": "in",
+        "value": [
+          "systeminfo.exe"
+        ],
+        "weight": 0,
+        "reason": "Expected executable was observed.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1082-REQ-003",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?systeminfo(?:\\.exe)?\"?\\s*$",
+        "weight": 0,
+        "reason": "Command matches supported behavior.",
+        "source": "manual"
+      }
+    ],
+    "positive_evidence": [
+      {
+        "rule_id": "T1082-POS-001",
+        "field": "process.command_line",
+        "operator": "matches_regex",
+        "value": "^\\s*\"?(?:[^\"\\r\\n]*[\\\\/])?systeminfo(?:\\.exe)?\"?\\s*$",
+        "weight": 0.7,
+        "reason": "Command supports technique behavior.",
+        "source": "manual"
+      },
+      {
+        "rule_id": "T1082-POS-002",
+        "field": "host.os",
+        "operator": "equals",
+        "value": "windows",
+        "weight": 0.3,
+        "reason": "Windows endpoint context.",
+        "source": "manual"
+      }
+    ],
+    "negative_evidence": [],
+    "exclusion_indicators": [],
+    "procedure_examples": [],
+    "mapping_guidance": {
+      "fallback_to_parent": false,
+      "allow_insufficient_evidence": true
+    },
+    "source_metadata": {
+      "attack_version": "19.1",
+      "source_url": "https://attack.mitre.org/techniques/T1082/",
+      "enrichment_source": "manual_endpoint_extension"
+    }
+  }
+}

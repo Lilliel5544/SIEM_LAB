@@ -1,0 +1,46 @@
+{
+  "standard": {
+    "attempted": 43,
+    "successful": 43,
+    "failed_or_degraded": 0,
+    "mapped": 11,
+    "mapping_coverage": 0.2558139534883721,
+    "status_distribution": {
+      "insufficient_evidence": 32,
+      "mapped": 11
+    },
+    "reference_agreement": 0.37209302325581395,
+    "positive_agreement": 0.2894736842105263,
+    "abstention_agreement": 1.0,
+    "reranker_pairs": 860,
+    "mean_latency_ms": 11960.716069767443,
+    "p50_latency_ms": 11639.516,
+    "p95_latency_ms": 12626.0271,
+    "p99_latency_ms": 18403.842039999985,
+    "mean_retrieval_ms": 6485.932325581395,
+    "mean_reranking_ms": 5472.998534883721,
+    "total_latency_ms": 514310.791
+  },
+  "evidence_guided": {
+    "attempted": 43,
+    "successful": 43,
+    "failed_or_degraded": 0,
+    "mapped": 38,
+    "mapping_coverage": 0.8837209302325582,
+    "status_distribution": {
+      "mapped": 38,
+      "insufficient_evidence": 5
+    },
+    "reference_agreement": 1.0,
+    "positive_agreement": 1.0,
+    "abstention_agreement": 1.0,
+    "reranker_pairs": 57,
+    "mean_latency_ms": 8312.843348837208,
+    "p50_latency_ms": 8464.114,
+    "p95_latency_ms": 8907.8045,
+    "p99_latency_ms": 9332.345599999999,
+    "mean_retrieval_ms": 6428.773162790698,
+    "mean_reranking_ms": 1882.4073488372094,
+    "total_latency_ms": 357452.264
+  }
+}

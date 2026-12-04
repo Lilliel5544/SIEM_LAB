@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import time
+import os
 from typing import Any
 
+from .baselines.sanitize import sanitize_alert
 from .clients import CrossEncoderReranker, HybridRetriever
 from .database import read_json
 from .evidence import evaluate_evidence
@@ -23,9 +25,29 @@ class MappingPipeline:
     def map_alert(self, raw_alert: Any) -> dict[str, Any]:
         started = time.perf_counter()
         alert = normalize_alert(raw_alert)
-        metadata_result = self._map_declared_metadata(alert, started)
-        if metadata_result is not None:
-            return metadata_result
+        mapping_mode = os.getenv(
+            "MAPPING_MODE",
+            "metadata_assisted"
+        ).strip().lower()
+
+        if mapping_mode not in {
+            "independent",
+            "metadata_assisted"
+        }:
+            raise ValueError(
+                f"Unsupported mapping mode: {mapping_mode}"
+            )
+
+        if mapping_mode == "independent":
+            alert, _ = sanitize_alert(alert)
+        else:
+            metadata_result = self._map_declared_metadata(
+                alert, started
+            )
+
+            if metadata_result is not None:
+                metadata_result["mapping_mode"] = mapping_mode
+                return metadata_result
         alert_text = (alert.get("derived") or {}).get("retrieval_text", "")
         if not alert_text.strip():
             raise ValueError("Normalized alert has no retrieval_text")
@@ -95,6 +117,8 @@ class MappingPipeline:
 
         elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
         return {
+            "mapping_mode": mapping_mode,
+            "mapping_source": "hybrid_retrieval_evidence",
             "mapping_status": status,
             "primary_mapping": primary,
             "supporting_evidence": chosen["supporting_evidence"] if chosen else [],

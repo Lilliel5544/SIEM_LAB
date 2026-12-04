@@ -35,6 +35,10 @@ EVIDENCE_FIELDS = {
     "file",
     "user",
     "derived",
+
+    # Endpoint evidence
+    "host",
+    "process",
 }
 
 
